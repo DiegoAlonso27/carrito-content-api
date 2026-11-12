@@ -3,7 +3,12 @@ import { describe, expect, it, vi, beforeAll, afterAll } from 'vitest';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/app.js';
-import { contactCollections, ensureContactSetup } from '../../src/modules/contact/contact.repo.js';
+import { MongoServerError, ObjectId, type Db } from 'mongodb';
+import {
+  ContactRepo,
+  contactCollections,
+  ensureContactSetup,
+} from '../../src/modules/contact/contact.repo.js';
 import type {
   ContactMessageDoc,
   ContactMessageDto,
@@ -587,5 +592,49 @@ describe('POST /v1/contact — rate limiting', () => {
     } finally {
       await limited.close();
     }
+  });
+});
+
+/*
+ * Solo la clave duplicada (11000) convierte un fallo de `insertOne` en «ya
+ * existía». Cualquier otro error del servidor debe propagarse aunque, entre
+ * tanto, haya aparecido un registro con el mismo `submissionId`: si no, un
+ * fallo real de escritura se respondería como alta idempotente. Con Mongo real
+ * no se puede forzar ese orden, así que se simula la colección.
+ */
+describe('ContactRepo.submit ante errores de escritura', () => {
+  function stubDb(insertError: Error): Db {
+    const winner = {
+      _id: new ObjectId(),
+      submissionId: 'ignored',
+      contentHash: 'otro',
+      isViewed: false,
+      viewedAtUtc: null,
+      viewedBy: null,
+      createdAtUtc: new Date('2026-01-01T00:00:00.000Z'),
+    };
+    let reads = 0;
+    const collection = {
+      findOne: () => Promise.resolve(reads++ === 0 ? null : winner),
+      insertOne: () => Promise.reject(insertError),
+    };
+    return { collection: () => collection } as unknown as Db;
+  }
+
+  const input = {
+    ...validPayload(),
+    telefonoPrefijo: '+51',
+  } as unknown as Parameters<ContactRepo['submit']>[0];
+
+  it('propaga un error del servidor que no es de clave duplicada', async () => {
+    const failure = new MongoServerError({ message: 'Document failed validation', code: 121 });
+    await expect(new ContactRepo(stubDb(failure)).submit(input)).rejects.toBe(failure);
+  });
+
+  it('con clave duplicada devuelve el registro ganador sin crear otro', async () => {
+    const duplicate = new MongoServerError({ message: 'E11000 duplicate key', code: 11000 });
+    const result = await new ContactRepo(stubDb(duplicate)).submit(input);
+    expect(result.created).toBe(false);
+    expect(result.matchesContent).toBe(false);
   });
 });

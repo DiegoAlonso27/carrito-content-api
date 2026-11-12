@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it, vi, beforeAll, afterAll } from 'vitest';
+import { describe, expect, it, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { PNG } from 'pngjs';
 import type { FastifyInstance } from 'fastify';
@@ -246,6 +246,47 @@ describe('POST /v1/complaints — alta válida y constancia', () => {
     expect(stored).not.toHaveProperty('userAgent');
   });
 
+  it('el tipo del adjunto sale de su firma mágica: PDF, PNG y JPEG', async () => {
+    // Sin un JPEG en la suite, romper su detección no fallaba nada.
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    const payload = validPayload();
+    const res = await post(
+      app,
+      complaintRequest(payload, { files: [makePdf(), makePng(true), jpeg] }),
+    );
+    expect(res.statusCode).toBe(201);
+
+    const stored = await app.mongo.formsDb
+      .collection<ComplaintDoc>(complaintsCollections.complaints)
+      .findOne({ submissionId: payload['submissionId'] as string });
+    expect(stored?.attachments.map((a) => a.contentType)).toEqual([
+      'application/pdf',
+      'image/png',
+      'image/jpeg',
+    ]);
+  });
+
+  it('un tipo detectado pero fuera de la allowlist configurada se rechaza', async () => {
+    const limited = buildApp(
+      makeTestConfig(
+        enabledConfig({
+          MONGO_URI: mongod.getUri(),
+          COMPLAINTS_ATTACHMENTS_ALLOWED_TYPES: 'application/pdf',
+        }),
+      ),
+    );
+    try {
+      await limited.ready();
+      const res = await post(limited, complaintRequest(validPayload(), { files: [makePng(true)] }));
+      expect(res.statusCode).toBe(400);
+      expect(
+        res.json<{ error: { details: Record<string, string[]> } }>().error.details['files'],
+      ).toEqual(['tipo de archivo no permitido (validado por firma mágica)']);
+    } finally {
+      await limited.close();
+    }
+  });
+
   it('normaliza el teléfono a solo dígitos y persiste país + snapshot del prefijo', async () => {
     const payload = validPayload({ consumer: { phone: ' (987) 654-321 ' } });
     await post(app, complaintRequest(payload));
@@ -407,6 +448,51 @@ describe('POST /v1/complaints — validación de entrada', () => {
     const notPng = Buffer.from('<svg></svg>', 'utf8');
     const res = await post(app, complaintRequest(validPayload(), { signature: notPng }));
     expect(res.statusCode).toBe(400);
+    // El 400 tiene que venir de la firma mágica, no de que el decodificador
+    // PNG tropiece después: sin esta aserción, quitar la comprobación de la
+    // cabecera seguía dando 400 por otra vía.
+    const body = res.json<{ error: { details: Record<string, string[]> } }>();
+    expect(body.error.details['consumerSignaturePng']).toEqual([
+      'no es un PNG válido (firma mágica incorrecta)',
+    ]);
+  });
+
+  // El límite de dimensiones es inclusivo: MAX_DIMENSION pasa, MAX+1 no. Se
+  // usan tiras de 2 px para no inflar la memoria del decodificador. El valor
+  // se fija aquí a propósito (no se exporta): cambiarlo es cambiar el contrato.
+  const MAX_DIMENSION = 4000;
+  it.each([
+    [MAX_DIMENSION, 2, 201],
+    [2, MAX_DIMENSION, 201],
+    [MAX_DIMENSION + 1, 2, 400],
+    [2, MAX_DIMENSION + 1, 400],
+  ])('firma de %ix%i px responde %i', async (width, height, expected) => {
+    const png = new PNG({ width, height });
+    png.data.fill(0);
+    for (let p = 0; p < 40; p++) png.data[p * 4 + 3] = 255; // trazo negro opaco
+    const res = await post(
+      app,
+      complaintRequest(validPayload(), { signature: PNG.sync.write(png) }),
+    );
+    expect(res.statusCode).toBe(expected);
+    if (expected === 400) {
+      const body = res.json<{ error: { details: Record<string, string[]> } }>();
+      expect(body.error.details['consumerSignaturePng']).toEqual([
+        'dimensiones del PNG fuera de rango',
+      ]);
+    }
+  });
+
+  it('400 por firma mágica cuando la firma es más corta que la cabecera PNG', async () => {
+    const res = await post(
+      app,
+      complaintRequest(validPayload(), { signature: Buffer.from([0x89, 0x50, 0x4e]) }),
+    );
+    expect(res.statusCode).toBe(400);
+    const body = res.json<{ error: { details: Record<string, string[]> } }>();
+    expect(body.error.details['consumerSignaturePng']).toEqual([
+      'no es un PNG válido (firma mágica incorrecta)',
+    ]);
   });
 
   it('400 cuando el submissionId no es UUID v4', async () => {
@@ -514,6 +600,42 @@ describe('POST /v1/complaints — G1 escala del monto reclamado', () => {
       const { status } = await submit(validPayload({ service: { claimedAmount } }));
       expect(status).toBe(201);
     }
+  });
+});
+
+describe('POST /v1/complaints — fechas de incidente y nacimiento', () => {
+  // Fechas en UTC, igual que `startOfUtcDay(now)` del validador: el límite es
+  // el día de hoy, que cuenta como pasado para el incidente (se reclama el
+  // mismo día) y como futuro para el nacimiento. Solo se congela `Date` (no
+  // los timers, que usan Mongo y Fastify): sin congelarlo, un test que cruce
+  // la medianoche UTC entre calcular la fecha y validarla fallaría solo.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-11T23:59:59.000Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const utcDay = (offsetDays: number): string =>
+    new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10);
+
+  it('acepta un incidente de hoy', async () => {
+    const { status, details } = await submit(validPayload({ detail: { incidentDate: utcDay(0) } }));
+    expect(details['detail.incidentDate']).toBeUndefined();
+    expect(status).toBe(201);
+  });
+
+  it('400 por campo cuando el incidente es de mañana', async () => {
+    const { status, details } = await submit(validPayload({ detail: { incidentDate: utcDay(1) } }));
+    expect(status).toBe(400);
+    expect(details['detail.incidentDate']).toBeDefined();
+  });
+
+  it('400 por campo cuando la fecha de nacimiento es hoy', async () => {
+    const { status, details } = await submit(validPayload({ consumer: { birthDate: utcDay(0) } }));
+    expect(status).toBe(400);
+    expect(details['consumer.birthDate']).toBeDefined();
   });
 });
 
@@ -625,7 +747,20 @@ describe('POST /v1/complaints — R1 teléfono por país (ADR-010)', () => {
       validPayload({ consumer: { phone: '412123456', phoneCountry: 'VE' } }),
     );
     expect(status).toBe(400);
-    expect(details['consumer.phone']).toBeDefined();
+    // Longitud fija (VE: 10) y rango (BR: 10–11) tienen mensajes distintos.
+    expect(details['consumer.phone']).toEqual([
+      'debe tener 10 dígitos para el país seleccionado',
+    ]);
+  });
+
+  it('BR con 9 dígitos: 400 con el rango de longitudes', async () => {
+    const { status, details } = await submit(
+      validPayload({ consumer: { phone: '119876543', phoneCountry: 'BR' } }),
+    );
+    expect(status).toBe(400);
+    expect(details['consumer.phone']).toEqual([
+      'debe tener entre 10 y 11 dígitos para el país seleccionado',
+    ]);
   });
 
   it('US con 10 dígitos: 201 (número extranjero admitido, p. ej. con Pasaporte)', async () => {

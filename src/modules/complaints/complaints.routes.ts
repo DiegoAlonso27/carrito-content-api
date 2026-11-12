@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { ObjectId } from 'mongodb';
+import { ObjectId, type WithId } from 'mongodb';
 import { Value } from '@sinclair/typebox/value';
 import multipart from '@fastify/multipart';
 import { complaintPayloadSchema, complaintReceiptSchema } from './complaints.schemas.js';
@@ -390,7 +390,7 @@ function idempotencyConflict(): AppError {
 }
 
 function matchesExistingSubmission(
-  existing: import('mongodb').WithId<ComplaintMetadataDoc>,
+  existing: WithId<ComplaintMetadataDoc>,
   payload: ComplaintPayload,
   consumer: ConsumerPersisted,
   signature: Buffer | null,
