@@ -1,11 +1,11 @@
 {
     "schema_version": 2,
-    "commit": "30b039f2f69153c0ec4a8cef42366ec12baa20b1",
-    "indexed_at": "2026-11-12T05:47:56Z",
+    "commit": "6bb5e4772297abda2257e5e5338fa37e6097b6fe",
+    "indexed_at": "2026-12-02T17:48:15Z",
     "project": "carrito-content-api",
     "nodes": 1618,
     "edges": 3805,
     "original_size": 6094848,
-    "compressed_size": 1155202,
+    "compressed_size": 1154461,
     "compression_level": 3
 }
